@@ -1,0 +1,263 @@
+---
+title: "2026-12-04 Sex Calls"
+author: "David McGaughey"
+date: today
+format:
+  html:
+    theme: flatly
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  message: false
+  warning: false
+  fig-width: 8
+  fig-height: 6
+  fig-dpi: 300
+  error: true
+  cache: false
+knitr:
+  opts_chunk:
+    collapse: true
+    comment: "#>"
+---
+
+
+/Users/mcgaugheyd/git/EiaD_build
+
+## Overview
+
+This document loads the EiaD human gene-level counts, aligns them with the sample metadata, and builds two count matrices (ENSG IDs and gene symbols). It then calls sex from the expression of *XIST* (X) and a set of chrY genes, and compares the calls with the labels in the metadata.
+
+It writes a new metadata file.
+
+```{r}
+#| label: setup
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(SummarizedExperiment)
+library(tidyverse)
+library(metamoRph)
+```
+
+## Parameters
+
+```{r}
+#| label: params
+se_path      <- "~/data/vogda/eiad/se_h5/se_gene_human.20261202.hdf5/"
+out_dir      <- path.expand("~/data/vogda/eiad/reference_pca")
+tissue_col   <- "Tissue"
+study_col    <- "study_accession"
+sex_col      <- "Sex"
+n_per_tissue <- 25
+seed         <- 20261203
+version      <- "2026-12-03"
+clip_max     <- 10
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+## Load data and align metadata
+
+```{r}
+#| label: load
+eiad <- HDF5Array::loadHDF5SummarizedExperiment(se_path)
+sample_mat <- assay(eiad, "counts") |> as.matrix()
+
+meta <- data.table::fread("../data/2026_11_27_EiaD.meta.tsv.gz")
+gene_count_meta <- tibble(sample_accession = colnames(sample_mat)) |>
+  left_join(meta |> as_tibble() |>
+              # these fields duplicate rows for the odd GTEx metadata
+              dplyr::select(-sample_title, -gtex_sra_run_accession, -run_accession) |>
+              distinct(),
+            by = "sample_accession")
+stopifnot(nrow(gene_count_meta) == ncol(sample_mat),
+          !anyDuplicated(gene_count_meta$sample_accession))
+
+meta_df <- as.data.frame(gene_count_meta)
+rownames(meta_df) <- meta_df$sample_accession
+```
+
+## Count matrices: ENSG and gene symbol
+
+Version suffixes and `_PAR_Y` tags are stripped from the Ensembl IDs. Rows that map to the same ID are summed, and rows with no ID are dropped.
+
+```{r}
+#| label: matrices
+ens <- sub("\\..*$", "", rownames(sample_mat))          # strips .version and _PAR_Y
+sym <- mapIds(org.Hs.eg.db, keys = unique(ens), column = "SYMBOL",
+              keytype = "ENSEMBL", multiVals = "first")  # names = ENSG, values = symbol
+
+collapse_rows <- function(m, ids) {                      # sum duplicate ids, drop NA/empty
+  keep <- !is.na(ids) & ids != ""
+  rowsum(m[keep, , drop = FALSE], ids[keep])
+}
+mat_ens <- collapse_rows(sample_mat, ens)
+mat_sym <- collapse_rows(sample_mat, unname(sym[ens]))
+```
+
+## Sex calling
+
+### Parameters
+
+```{r}
+#| label: sex-params
+x_genes <- "XIST"
+y_genes <- c("USP9Y", "EIF1AY", "KDM5D", "UTY", "RPS4Y1", "DDX3Y", "ZFY")
+
+valley <- 2; spread <- 2   # delta band: female if delta >= 4, male if delta <= 0
+y_min     <- 1             # min Y score to support a male call
+x_floor   <- 1             # XIST must exceed this for any female call, and below it (with low Y) = no signal
+y_lo      <- 0.3           # "virtually no chrY"
+min_depth <- 0             # raise to keep shallow libraries out of the Y-absent call
+
+missing <- setdiff(c(x_genes, y_genes), rownames(mat_sym))
+if (length(missing)) stop("not in mat_sym: ", paste(missing, collapse = ", "))
+```
+
+### Scores and calls
+
+```{r}
+#| label: sex-calls
+lc_all <- normalize_data(mat_sym)   # log1p CPM
+lc <- tibble(sample_accession = colnames(lc_all),
+             Xscore   = colMeans(lc_all[x_genes, , drop = FALSE]),
+             Yscore   = colMeans(lc_all[y_genes, , drop = FALSE]),
+             lib_size = colSums(mat_sym)) |>
+  mutate(XYdelta = Xscore - Yscore)
+
+call_levels <- c("female", "female (Y-absent)", "male", "ambiguous", "low signal")
+
+chk <- gene_count_meta |>
+  left_join(lc, by = "sample_accession") |>
+  mutate(study = meta_df[sample_accession, study_col],
+         label = tolower(Sex),
+         call_class = case_when(
+           Yscore < y_lo & Xscore > x_floor & lib_size >= min_depth ~ "female (Y-absent)",
+           Xscore <= x_floor & Yscore < y_min                       ~ "low signal",
+           XYdelta >= valley + spread                               ~ "female",
+           XYdelta <= valley - spread & Yscore >= y_min             ~ "male",
+           TRUE                                                     ~ "ambiguous"),
+         call_class = factor(call_class, levels = call_levels),
+         sex_call = case_when(call_class %in% c("female", "female (Y-absent)") ~ "female",
+                              call_class == "male"                             ~ "male"),
+         agreement = case_when(is.na(sex_call)    ~ "no call",
+                               is.na(label)       ~ "unlabeled",
+                               sex_call == label  ~ "label ok",
+                               TRUE               ~ "label conflicts"))
+```
+
+### Agreement with metadata labels
+
+```{r}
+#| label: agreement
+count(chk, label, call_class, agreement)
+```
+
+Studies contributing label conflicts:
+
+```{r}
+#| label: conflicts
+chk |> filter(agreement == "label conflicts") |> count(study, label, sex_call, sort = TRUE)
+```
+
+## Plots
+
+### Distribution of X − Y delta
+
+```{r}
+#| label: fig-delta
+#| fig-cap: "XIST minus chrY score, coloured by metadata label. Dashed lines mark the male/female thresholds."
+ggplot(chk, aes(XYdelta, fill = label)) +
+  geom_histogram(bins = 60, alpha = .6, position = "identity") +
+  geom_vline(xintercept = c(valley - spread, valley + spread), linetype = 2) +
+  cowplot::theme_cowplot()
+```
+
+### X vs Y score
+
+```{r}
+#| label: scatter-setup
+lim <- range(c(chk$Xscore, chk$Yscore), na.rm = TRUE)
+
+conflicts <- filter(chk, agreement == "label conflicts")
+
+call_colors <- c(female = "#d95f02", "female (Y-absent)" = "#fdae6b",
+                 male = "#1b9e77", ambiguous = "#7570b3",
+                 "low signal" = "grey50")
+
+xy_plot <- ggplot(chk, aes(Yscore, Xscore)) +
+  # Y-absent female zone (light orange) and no-signal corner (grey)
+  annotate("rect", xmin = -Inf, xmax = y_lo, ymin = x_floor, ymax = Inf,
+           fill = "#d95f02", alpha = .08) +
+  annotate("rect", xmin = -Inf, xmax = y_min, ymin = -Inf, ymax = x_floor,
+           fill = "grey80", alpha = .6) +
+  geom_abline(slope = 1, intercept = c(valley - spread, valley + spread),
+              linetype = 2, color = "grey30") +
+  geom_point(aes(color = call_class), alpha = .5, size = 1.5) +
+  geom_point(data = conflicts,
+             shape = 21, size = 3.5, stroke = 1, color = "black") +
+  ggrepel::geom_text_repel(data = conflicts,
+                           aes(label = sample_accession), size = 2.5,
+                           max.overlaps = 30, bg.colour = "white") +
+  scale_color_manual(values = call_colors, drop = FALSE, name = "call") +
+  coord_equal(xlim = lim, ylim = lim) +
+  cowplot::theme_cowplot() +
+  labs(x = paste0("mean log1p CPM: ", paste(y_genes, collapse = "/")),
+       y = paste0("mean log1p CPM: ", paste(x_genes, collapse = "/")))
+```
+
+Faceted by metadata label:
+
+```{r}
+#| label: fig-xy-facet
+#| fig-width: 10
+#| fig-height: 5.5
+#| fig-cap: "Mean log1p CPM of XIST vs chrY genes, faceted by metadata sex label. Circled points disagree with the label."
+xy_plot + facet_wrap(~ label, labeller = label_both)
+```
+
+All samples together:
+
+```{r}
+#| label: fig-xy-all
+#| fig-width: 6.5
+#| fig-height: 6
+#| fig-cap: "As above, all samples in one panel."
+xy_plot
+```
+
+## Add predicted sex to the metadata
+
+A confident expression-based call takes priority. Otherwise a valid existing label (`female` or `male`) is kept.
+
+```{r}
+#| label: add-predict
+new_cols <- c("sex_predict", "Xscore", "Yscore")
+
+gene_count_meta <- gene_count_meta |>
+  dplyr::select(-any_of(new_cols)) |>
+  left_join(chk |> transmute(sample_accession,
+                             # confident expression call wins; otherwise keep a valid existing label
+                             sex_predict = coalesce(sex_call,
+                                                    if_else(label %in% c("female", "male"),
+                                                            label, NA_character_)),
+                             Xscore, Yscore),
+            by = "sample_accession")
+
+stopifnot(nrow(gene_count_meta) == ncol(sample_mat),
+          !anyDuplicated(gene_count_meta$sample_accession))
+
+count(gene_count_meta, Sex, sex_predict)
+```
+
+## Save
+
+```{r}
+# gene_count_meta |> write_tsv("../data/2026_12_04_EiaD.meta.tsv.gz")
+```
+
+## Session info
+
+```{r}
+sessionInfo()
+```
