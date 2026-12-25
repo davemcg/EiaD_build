@@ -1,0 +1,373 @@
+---
+title: "QC 2026"
+author: "David McGaughey"
+date: today
+format:
+  html:
+    theme: flatly
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  message: false
+  warning: false
+  fig-width: 8
+  fig-height: 6
+  fig-dpi: 300
+  error: true
+  cache: false
+knitr:
+  opts_chunk:
+    collapse: true
+    comment: "#>"
+---
+
+
+/Users/mcgaugheyd/git/EiaD_build
+
+
+```{r}
+library(SummarizedExperiment)
+library(tidyverse)
+library(ggrepel)
+library(metamoRph)
+library(conflicted); conflict_prefer_all("dplyr", quiet = TRUE)
+```
+
+
+```{r}
+# run qc overview
+# ---- parameters -------------------------------------------------------------
+se_path   <- "~/data/vogda/eiad/se_h5/se_gene_human.20261120.hdf5/"
+out_dir   <- "~/data/eiad/reference_pca"          # one location, versioned
+study_col <- "study_accession"             # <-- adjust to your metadata column
+n_per_tissue <- 25
+k_dist    <- 15      # PCs used for robust L1 
+mad_cut   <- 3     # robust z cutoff for flagging
+seed      <- 2026-11-20                    
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ---- load + align metadata --------------------------------------------------
+eiad <- HDF5Array::loadHDF5SummarizedExperiment(se_path)
+emeta <- colData(eiad) |> as_tibble()
+sample_mat <- assay(eiad, "counts") |> as.matrix()
+stopifnot(!anyDuplicated(colnames(sample_mat)))
+
+gene_count_meta <- tibble(sample_accession = colnames(sample_mat)) |>
+  left_join(emeta |>
+              dplyr::select(-sample_title, -gtex_sra_run_accession, -run_accession) |>
+              distinct(),
+            by = "sample_accession")
+stopifnot(nrow(gene_count_meta) == ncol(sample_mat),
+          !anyDuplicated(gene_count_meta$sample_accession))
+
+# make eye only
+eye_mat <- sample_mat[,gene_count_meta$Cohort == 'Eye']
+eye_count_meta <- gene_count_meta |> filter(Cohort == 'Eye')
+
+
+run_reference_qc <- function(counts,                 # genes x samples matrix (this cohort only)
+                             meta,                   # tibble/data.frame with sample_accession
+                             tissue_col   = "Tissue",
+                             study_col    = "study_accession",
+                             exclude_regex = NULL,   # e.g. "AMD", applied to exclude_col
+                             exclude_col  = "Perturbation",
+                             n_per_tissue = 25,
+                             min_ref      = 10,      # min core samples/tissue to score L1
+                             n_pc         = 50,
+                             k_dist       = 15,
+                             mad_cut      = 3,
+                             clip_max     = 10,
+                             seed         = 20261120,
+                             out_prefix   = NULL) {   # e.g. "~/data/eiad/reference_pca/all"
+  
+  # -- align metadata to the counts columns (this cohort only) ----
+  meta <- as_tibble(meta) |> filter(sample_accession %in% colnames(counts))
+  counts <- counts[, meta$sample_accession, drop = FALSE]
+  stopifnot(!anyDuplicated(meta$sample_accession),
+            identical(colnames(counts), meta$sample_accession))
+  meta_df <- as.data.frame(meta); rownames(meta_df) <- meta_df$sample_accession
+  
+  # -- core set: no replacement, spread across studies ----
+  set.seed(seed)
+  eligible <- meta |> filter(!is.na(.data[[tissue_col]]))
+  if (!is.null(exclude_regex))
+    eligible <- eligible |> filter(!grepl(exclude_regex, .data[[exclude_col]]))
+  
+  core_set <- eligible |>
+    group_by(.data[[tissue_col]], .data[[study_col]]) |> mutate(w = 1 / n()) |> ungroup() |>
+    group_by(.data[[tissue_col]]) |>
+    group_modify(~ slice_sample(.x, n = min(nrow(.x), n_per_tissue), weight_by = w)) |>
+    ungroup() |> pull(sample_accession)
+  
+  # -- reference PCA, projection, tissue model ----
+  core_mm <- run_pca(counts[, core_set], meta_df[core_set, ],
+                     irlba_n = n_pc, clip_max = clip_max)
+  other_ids <- setdiff(colnames(counts), core_set)
+  proj_mm <- metamoRph(counts[, other_ids, drop = FALSE],
+                       core_mm$PCA$rotation, core_mm$center_scale)
+  
+  pcs <- seq_len(min(n_pc, ncol(core_mm$PCA$x)))
+  stopifnot(identical(colnames(core_mm$PCA$x)[pcs], colnames(proj_mm)[pcs]))
+  full_pca <- rbind(core_mm$PCA$x[, pcs], as.matrix(proj_mm)[, pcs])[meta$sample_accession, ]
+  mm_model <- model_build(core_mm$PCA$x[, pcs], core_mm$meta[[tissue_col]], num_PCs = length(pcs))
+  
+  # -- robust L1 ----
+  robust_l1 <- function(scores, ref) {
+    k <- min(k_dist, ncol(ref))
+    ctr <- apply(ref[, 1:k, drop = FALSE], 2, median)
+    spr <- apply(ref[, 1:k, drop = FALSE], 2, mad); spr[spr == 0] <- NA
+    z <- sweep(sweep(scores[, 1:k, drop = FALSE], 2, ctr, "-"), 2, spr, "/")
+    rowSums(abs(z), na.rm = TRUE)
+  }
+  core_by_tissue <- split(core_set, meta_df[core_set, tissue_col])
+  
+  l1_core <- imap_dfr(core_by_tissue, \(ids, tissue) {
+    tibble(sample_accession = ids,
+           l1 = if (length(ids) < min_ref) NA_real_
+           else map_dbl(ids, \(id) robust_l1(full_pca[id, , drop = FALSE],
+                                             full_pca[setdiff(ids, id), , drop = FALSE])))
+  })
+  l1_other <- map_dfr(other_ids, \(id) {
+    ref <- core_by_tissue[[as.character(meta_df[id, tissue_col])]]
+    tibble(sample_accession = id,
+           l1 = if (is.null(ref) || length(ref) < min_ref) NA_real_
+           else robust_l1(full_pca[id, , drop = FALSE], full_pca[ref, , drop = FALSE]))
+  })
+  l1_all <- bind_rows(l1_core, l1_other)
+  
+  # -- label disagreement ----
+  calls <- model_apply(mm_model, as.data.frame(full_pca),
+                       experiment_labels = meta_df[[tissue_col]]) |>
+    dplyr::select(sample_accession = sample_id, annotated = sample_label,
+                  predicted = predict, pred_score = max_score)
+  stopifnot(identical(calls$sample_accession, rownames(full_pca)))
+  
+  # -- combine + flag ----
+  robust_z <- \(x) (x - median(x, na.rm = TRUE)) / mad(x, na.rm = TRUE)
+  scores <- meta |>
+    dplyr::select(sample_accession, all_of(c(tissue_col, study_col))) |>
+    mutate(in_core = sample_accession %in% core_set) |>
+    left_join(l1_all, by = "sample_accession") |>
+    left_join(calls, by = "sample_accession") |>
+    group_by(.data[[tissue_col]]) |>
+    mutate(l1_z = robust_z(log(l1))) |>
+    ungroup() |>
+    mutate(flag_l1    = l1_z > mad_cut,
+           flag_label = !is.na(annotated) & annotated != predicted,
+           n_flags    = flag_l1 + flag_label)
+  
+  out <- list(scores = scores, core_set = core_set, core_mm = core_mm,
+              meta = meta,
+              mm_model = mm_model, full_pca = full_pca,
+              params = list(n_per_tissue = n_per_tissue, k_dist = k_dist, mad_cut = mad_cut,
+                            clip_max = clip_max, seed = seed, n_samples = ncol(counts),
+                            date = Sys.Date()))
+  if (!is.null(out_prefix)) {
+    dir.create(dirname(out_prefix), showWarnings = FALSE, recursive = TRUE)
+    writeLines(core_set, paste0(out_prefix, "_core_samples.txt"))
+    write_tsv(scores, paste0(out_prefix, "_scores.tsv"))
+    saveRDS(out, paste0(out_prefix, "_reference.rds"))
+  }
+  out
+}
+```
+
+```{r}
+
+all <- run_reference_qc(sample_mat, gene_count_meta)
+eye <- run_reference_qc(eye_mat, eye_count_meta)
+
+ref_pcs <- eye$meta |> 
+  left_join(eye$full_pca |> as_tibble(rownames = 'sample_accession')) |> 
+  left_join(eye$scores)
+
+all_ref_pcs <- all$meta |> 
+  left_join(all$full_pca |> as_tibble(rownames = 'sample_accession')) |> 
+  left_join(all$scores)
+```
+
+```{r, fig.width=7, fig.height=5}
+ref_pcs |> 
+  ggplot(aes(x=PC1,y=PC2,color=Tissue)) + 
+  geom_point() + 
+  ggrepel::geom_text_repel(data = ref_pcs |> group_by(Tissue) |> 
+                             summarise(PC1 = median(PC1),
+                                       PC2 = median(PC2)),
+                           aes(label = Tissue), bg.colour = 'white') +
+  cowplot::theme_minimal_grid() +
+  scale_color_manual(values= c(pals::trubetskoy(), pals::trubetskoy(), pals::alphabet()) |> unname()) +
+  theme(legend.position = 'None')
+
+ref_pcs |> 
+  ggplot(aes(x=PC3,y=PC4,color=Tissue)) + 
+  geom_point() + 
+  ggrepel::geom_text_repel(data = ref_pcs |> group_by(Tissue) |> 
+                             summarise(PC3 = median(PC3),
+                                       PC4 = median(PC4)),
+                           aes(label = Tissue), bg.colour = 'white') +
+  cowplot::theme_minimal_grid() +
+  scale_color_manual(values= c(pals::trubetskoy(), pals::trubetskoy(), pals::alphabet()) |> unname()) +
+  theme(legend.position = 'None')
+```
+## Retina
+```{r, fig.width=16, fig.height=10}
+
+ref_pcs |> 
+  filter(Tissue == 'Retina') |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = ref_pcs |> filter(Tissue == 'Retina'), color = 'gray', alpha = 0.5) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Age + Sub_Tissue + Source , labeller = labeller(.multi_line = FALSE))
+
+
+```
+
+### remove:
+
+PC1 for retina is roughly age/maturity (younger on right, older on left)
+
+- remove retina endothelial
+- remove retina RGC
+- remove retina adult with PC1 > -10
+  - c("SRS360123", "SRS360124", "SRS7504869", "SRS7504868")
+- remove study SRP287152 as the remaining samples are separated in PC1/PC2
+
+## RPE - Choroid
+
+### remove
+
+donor_2_RPE (a bit apart)
+
+
+### rename Choroid and RPE to RPE-Choroid
+
+No large difference between native choroid and native RPE
+
+```{r, fig.width=16, fig.height=10}
+ref_pcs |> 
+  filter(Tissue %in% c('RPE', 'Choroid')) |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = ref_pcs |> filter(Tissue %in% c('RPE', 'Choroid')), color = 'gray', alpha = 0.5) +
+  ggrepel::geom_text_repel(data = ref_pcs |> filter(flag_l1,
+                                                    Tissue %in% c('RPE', 'Choroid')),
+                           aes(label = sample_accession), size = 3) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue + Age + Source , labeller = labeller(.multi_line = FALSE))
+```
+
+## Cornea
+```{r, fig.width=16, fig.height=10}
+ref_pcs |> 
+  filter(Tissue == 'Cornea') |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = ref_pcs |> filter(Tissue == 'Cornea'), color = 'gray', alpha = 0.5) +
+  ggrepel::geom_text_repel(data = ref_pcs |> filter(flag_l1,
+                                                    Tissue == 'Cornea'),
+                           aes(label = sample_accession), size = 3) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue + Age + Source , labeller = labeller(.multi_line = FALSE))
+```
+## Lens
+```{r, fig.width=16, fig.height=4}
+ref_pcs |> 
+  filter(Tissue == 'Lens') |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = ref_pcs |> filter(Tissue == 'Lens'), color = 'gray', alpha = 0.5) +
+  ggrepel::geom_text_repel(data = ref_pcs |> filter(flag_l1,
+                                                    Tissue == 'Lens'),
+                           aes(label = sample_accession), size = 3) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue + Age + Source , labeller = labeller(.multi_line = FALSE))
+```
+
+## ESC, iPSC
+```{r, fig.width=16, fig.height=10}
+ref_pcs |> 
+  filter(Tissue %in% c("ESC",'iPSC')) |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = ref_pcs |> filter(Tissue %in% c("ESC",'iPSC')), color = 'gray', alpha = 0.5) +
+  ggrepel::geom_text_repel(data = ref_pcs |> filter(flag_l1,
+                                                   Tissue %in% c("ESC",'iPSC')),
+                           aes(label = sample_accession), size = 3) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue + Age + Source , labeller = labeller(.multi_line = FALSE))
+
+```
+
+```{r, fig.width=7, fig.height=4}
+ref_pcs |> 
+  filter(Tissue == 'Conjunctiva') |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = ref_pcs |> filter(Tissue == 'Conjunctiva'), color = 'gray', alpha = 0.5) +
+  ggrepel::geom_text_repel(data = ref_pcs |> filter(flag_l1,
+                                                    Tissue == 'Conjunctiva'),
+                           aes(label = sample_accession), size = 3) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue + Age + Source , labeller = labeller(.multi_line = FALSE))
+```
+## GTEx
+
+### remove
+
+Brain c(SRS408660, SRS408781, SRS629841), Pituitary (SRS389772), and Adipose (SRS332999) L1 outliers
+
+```{r, fig.width=30, fig.height=15}
+all_ref_pcs |> 
+  filter(Cohort  %in% c("Body")) |> 
+  ggplot(aes(x=PC1,y=PC2,color=flag_l1)) + 
+  geom_point(data = all_ref_pcs |>  filter(Cohort  %in% c("Body")), color = 'gray', alpha = 0.5) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue , labeller = labeller(.multi_line = FALSE)) +
+  scale_color_manual(values = c(pals::alphabet2(), pals::okabe()) |> unname())
+
+all_ref_pcs |> 
+  filter(Cohort  %in% c("Body")) |> 
+  ggplot(aes(x=PC3,y=PC4,color=flag_l1)) + 
+  geom_point(data = all_ref_pcs |>  filter(Cohort  %in% c("Body")), color = 'gray', alpha = 0.5) +
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  facet_wrap(~Tissue + Sub_Tissue , labeller = labeller(.multi_line = FALSE)) +
+  scale_color_manual(values = c(pals::alphabet2(), pals::okabe()) |> unname())
+```
+# Meta Update
+```{r}
+orig_meta <- data.table::fread("../data/2026_11_19_EiaD.meta.tsv.gz")
+
+orig_meta_e <- orig_meta |> filter(
+  !sample_accession %in% c(
+    c('SRS408660', 'SRS408781', 'SRS629841'),
+    c('SRS332999'),
+    c("SRS389772"),
+    c("SRS360123", "SRS360124", "SRS7504869", "SRS7504868"),
+    c("donor_2_rpe"),
+    c("SRS1572426","SRS1572428","SRS1572427","SRS1936993","SRS1936992","SRS1936982","SRS1936981")
+  ),
+  study_accession != 'SRP287152'
+) |> 
+  mutate(Tissue = case_when(Tissue = Tissue %in% c("Choroid","RPE") & Age == 'Adult' & Source == "Native" ~ 'RPE - Choroid',
+                            Tissue = Tissue %in% c("Choroid","RPE") & Age == 'Infant' & Source == "Native" ~ 'RPE - Choroid',
+                            TRUE ~ Tissue))
+
+# orig_meta_e |> write_tsv("../data/2026_11_27_EiaD.meta.tsv.gz")
+```
+
+```{r}
+all_ref_pcs |> 
+  left_join(orig_meta_e |> select(nTissue = Tissue, sample_accession) |> unique()) |> 
+  filter(!is.na(nTissue)) |> 
+  #filter(Cohort  %in% c("Body")) |> 
+  ggplot(aes(x=PC1,y=PC2,color=nTissue)) + 
+  geom_point() + 
+  cowplot::theme_minimal_grid() + 
+  theme(legend.position = "None") +
+  scale_color_manual(values = c(pals::alphabet2(), pals::okabe(), pals::trubetskoy(), pals::alphabet()) |> unname()) +
+  facet_wrap(~nTissue)
+```

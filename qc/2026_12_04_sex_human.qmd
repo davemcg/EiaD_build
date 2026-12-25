@@ -253,7 +253,7 @@ count(gene_count_meta, Sex, sex_predict)
 ## Save
 
 ```{r}
-# gene_count_meta |> write_tsv("../data/2026_12_04_EiaD.meta.tsv.gz")
+meta |> left_join(gene_count_meta |> select(sample_accession, any_of(new_cols))) |> write_tsv("../data/2026_12_04_EiaD.meta.tsv.gz")
 ```
 
 ## Session info

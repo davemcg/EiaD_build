@@ -1,149 +1,140 @@
-# PCA
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(SummarizedExperiment)
 library(tidyverse)
 library(metamoRph)
-##################
-# Load in file containing samples to remove from PCA analysis
-excluded_samples <- scan("data/excluded_samples.txt", what = "character")
-# Load in metadata
-emeta <- data.table::fread('data/eyeIntegration23_meta_2023_09_01.csv.gz') %>% 
-  filter(!sample_accession %in% excluded_samples) %>% as_tibble()
-##################
-
-###################
-# Load in counts
-# samples are columns
-# genes are rows
-mat <- vroom::vroom("counts/gene_counts.csv.gz") %>% data.frame()
-mat <- mat[,(!colnames(mat) %in% excluded_samples)]# Subset to remove excluded samples
-mat2 <- mat[,2:ncol(mat)] %>% as.matrix()
-###################
-
-
-######################
-# Light processing
-# set rownames and remove .digit at the end
-row.names(mat2) <- mat[,1] %>% str_extract(., 'ENSG\\d+')
-sample_mat <- mat2
-##########################
-
-
-###########################
-# Align metadata to counts matrix
-gene_count_meta <- colnames(sample_mat) %>% 
-  enframe(value = 'sample_accession') %>% 
-  left_join(emeta %>% as_tibble() %>% 
-              # these fields create duplicated entries for the sort-of-odd GTEX metadata
-              dplyr::select(-sample_title, -gtex_sra_run_accession, -run_accession) %>% unique())
-##############################
-
-
-
-
-#################################
-# hard set samples for PCA
-# up to 50 per tissue
-# the hope is not have the change this much
-# but to simply project new data onto it
-# set.seed(2023-08-18)
-# core_set <- gene_count_meta %>% 
-#   filter(!grepl("AMD", Perturbation )) %>% 
-#   group_by(Tissue) %>% 
-#   sample_n(50, replace = TRUE) %>% 
-#   unique() %>% 
-#   pull(sample_accession)
-
-# write(core_set, file  = '../data/core_pca_samples.txt')
-core_set <- scan('../data/core_pca_samples.txt', what='character')
-#####################################
-
-#####################################
-# add in human readable gene names
-gene_annotations <-
-  data.table::fread("counts/gene_anno.csv.gz")
-row.names(sample_mat) <- row.names(sample_mat) %>% 
-  enframe(value = 'gene_id') %>% 
-  left_join(gene_annotations %>% select(gene_id, gene_name) %>% unique() %>% 
-              mutate(gene_id = gsub("\\.\\d+$","",gene_id))) %>% 
-  mutate(ID = paste0(gene_name, ' (', gene_id, ')')) %>% 
-  pull(ID)
-####################################
-
-
-
-
-#########################################
-# run pca and project the rest onto it
-core_mat <- sample_mat[,core_set]
-gene_count_meta_core <- gene_count_meta %>% data.frame()
-row.names(gene_count_meta_core) <- gene_count_meta_core$sample_accession
-core_mm <- metamoRph::run_pca(core_mat, gene_count_meta_core[core_set,], irlba_n = 50)
-
-other_mat <- sample_mat[,colnames(sample_mat)[!colnames(sample_mat) %in% core_set]]
-row.names(other_mat) <- str_extract(row.names(other_mat), "ENSG\\d+")
-proj_mm <- metamoRph::metamoRph(other_mat, core_mm$PCA$rotation, core_mm$center_scale)
-
-full_pca_mat <- rbind(core_mm$PCA$x,
-                      proj_mm)[,1:50]
-mm_model <- metamoRph::model_build(core_mm$PCA$x, core_mm$meta$Tissue)
-# guesses <- metamoRph::model_apply(mm_model, proj_mm, gene_count_meta_core[colnames(other_mat),] %>% pull(Tissue))
-# guesses %>% filter(sample_label != predict) %>% 
-#   left_join(gene_count_meta, by = c("sample_id" = "sample_accession")) %>% 
-#   select(sample_id:max_score, Source, Age, Sub_Tissue) %>% data.frame()
-#########################################
-
-
 
 # 
-# # ##############################
-# # # collapse technical replicates to the sample level
-# # library(DESeq2)
-# # dds <- DESeqDataSetFromMatrix(mat, gene_count_meta, design = ~ Tissue)
-# # dds <- collapseReplicates(dds, groupby = colData(dds)$sample_accession)
-# # 
-# # # now extract the sample accession level counts
-# # sample_mat <- assay(dds, 'counts')
-# # # merge with TPMpb (pb is pseudoBulk)
-# 
-# # load in scRNA pseudobulk counts data from plae/scEiaD
-# pb <- read_tsv('http://hpc.nih.gov/~mcgaugheyd/scEiaD/2022_03_22/4000-counts-universe-study_accession-scANVIprojection-15-5-20-50-0.1-CellType_predict-Homo_sapiens.Staged.pseudoCounts.tsv.gz') 
-# pb_genes <- pb$Gene
-# pb_mat <- pb[,-1] %>% as.matrix()
-# row.names(pb_mat) <- pb_genes
-# 
-# mat_all <- cbind(sample_mat[intersect(row.names(sample_mat) , row.names(pb_mat)),],
-#                 pb_mat[intersect(row.names(sample_mat) , row.names(pb_mat)),])
-# 
-# #####
-# # proj scrna
-# plae_mm <- metamoRph::metamoRph(pb_mat, core_mm$PCA$rotation, core_mm$center_scale)
-# sc_guesses <- metamoRph::model_apply(mm_model, plae_mm, str_extract(row.names(plae_mm), "__.*__") %>% gsub("__","",.))
-# sc_guesses %>% filter(sample_label != predict) %>% left_join(gene_count_meta, by = c("sample_id" = "sample_accession")) %>% select(sample_id:max_score, Source, Age, Sub_Tissue) %>% data.frame()
-# #######################
+# Build all sample ref pca (with ENSG and SYMBOL notation)
+# Build eye only  sample ref pca (with ENSG and SYMBOL notation)
+# ---- parameters ---------------------------------------------------------------
+se_path      <- "~/data/vogda/eiad/se_h5/se_gene_human.20261202.hdf5/"
+out_dir      <- path.expand("~/data/vogda/eiad/reference_pca")
+tissue_col   <- "Tissue"
+study_col    <- "study_accession"
+sex_col      <- "Sex"
+donor_col    <- NULL            # e.g. the GTEx subject-id column; if set, donors in the
+n_per_tissue <- 25
+seed         <- 20261203
+version      <- "2026-12-03"
+clip_max     <- 10
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ---- load + align metadata ----------------------------------------------------
+eiad <- HDF5Array::loadHDF5SummarizedExperiment(se_path)
+sample_mat <- assay(eiad, "counts") |> as.matrix()
+
+gene_count_meta <- tibble(sample_accession = colnames(sample_mat)) |>
+  left_join(colData(eiad) |> as_tibble() |>
+              # these fields duplicate rows for the odd GTEx metadata
+              dplyr::select(-sample_title, -gtex_sra_run_accession, -run_accession) |>
+              distinct(),
+            by = "sample_accession")
+stopifnot(nrow(gene_count_meta) == ncol(sample_mat),
+          !anyDuplicated(gene_count_meta$sample_accession))
+
+meta_df <- as.data.frame(gene_count_meta)
+rownames(meta_df) <- meta_df$sample_accession
+
+# ---- matrices: ENSG (version-stripped) and gene symbol -------------------------
+ens <- sub("\\..*$", "", rownames(sample_mat))          # strips .version and _PAR_Y
+sym <- mapIds(org.Hs.eg.db, keys = unique(ens), column = "SYMBOL",
+              keytype = "ENSEMBL", multiVals = "first")  # names = ENSG, values = symbol
+
+collapse_rows <- function(m, ids) {                      # sum duplicate ids, drop NA/empty
+  keep <- !is.na(ids) & ids != ""
+  rowsum(m[keep, , drop = FALSE], ids[keep])
+}
+mat_ens <- collapse_rows(sample_mat, ens)
+mat_sym <- collapse_rows(sample_mat, unname(sym[ens]))
+
+# ---- core selection: up to n_core per group, spread across studies ------------
+pick_core <- function(meta, n_core = n_per_tissue, balance_col = NULL) {
+  set.seed(seed)
+  d <- meta |> filter(is.na(Perturbation), !is.na(.data[[tissue_col]]))
+  if (!is.null(balance_col)) d <- d |> filter(!is.na(.data[[balance_col]]))
+  grp <- c(tissue_col, balance_col)
+  d |>
+    group_by(across(all_of(c(grp, study_col)))) |> mutate(w = 1 / n()) |> ungroup() |>
+    group_by(across(all_of(grp))) |>
+    group_modify(~ slice_sample(.x, n = min(nrow(.x), n_core), weight_by = w)) |>
+    ungroup() |>
+    pull(sample_accession)
+}
+
+# ---- one builder for every reference -------------------------------------------
+build_reference <- function(mat, 
+                            core_ids, 
+                            description, 
+                            label_col = tissue_col,
+                            num_PCs = 50, 
+                            force_genes = NULL, 
+                            ntop = 1000) {
+  small <- length(core_ids) <= 100
+  if (length(force_genes))   # zero-variance genes make run_pca(clip_max=) stop
+    force_genes <- force_genes[apply(mat[force_genes, core_ids, drop = FALSE], 1, var) > 0]
+  ref <- run_pca(mat[, core_ids], meta_df[core_ids, ],
+                 method = if (small) "prcomp" else "irlba",
+                 irlba_n = min(50, length(core_ids) - 1),
+                 ntop = ntop,
+                 clip_max = clip_max,
+                 hvg_force = force_genes,
+                 remove_regex = "")                      # exclusions already applied above
+  ref$info$description <- description
+  
+  other <- setdiff(colnames(mat), core_ids)
+  proj  <- metamoRph(mat[, other, drop = FALSE], ref)
+  stopifnot(identical(colnames(proj), colnames(ref$PCA$x)))
+  
+  list(ref   = ref,
+       core  = core_ids,
+       pca   = rbind(ref$PCA$x, as.matrix(proj))[gene_count_meta$sample_accession, ],
+       model = model_build(ref$PCA$x, ref$meta[[label_col]],
+                           num_PCs = num_PCs, verbose = FALSE))
+}
+
+
+# ---- the references ---------------------------------------------------------------
+refs <- list(
+  eiad_ensembl     = build_reference(mat_ens, pick_core(gene_count_meta),
+                            "eiad all tissues (no perturbation), 2026-12"),
+  eiad_symbol     = build_reference(mat_sym, pick_core(gene_count_meta),
+                                    "eiad all tissues (no perturbation), 2026-12"),
+  eiad_eye_ensembl     = build_reference(mat_ens, pick_core(filter(gene_count_meta, Cohort == "Eye")),
+                            "eiad eye cohort only (no perturbation), 2026-12"),
+  eiad_eye_symbol     = build_reference(mat_sym, pick_core(filter(gene_count_meta, Cohort == "Eye")),
+                                         "eiad eye cohort only (no perturbation), 2026-12"))
 
 
 
+# ---- plot ---------------------------------------------------------------------------
+pal <- c(pals::okabe(), pals::trubetskoy(), pals::alphabet()) |> unname()
 
-########################################################
+pca_tbl <- function(x) {
+  gene_count_meta |>
+    mutate(in_core = sample_accession %in% x$core) |>
+    left_join(as_tibble(x$pca, rownames = "sample_accession"), by = "sample_accession")
+}
 
-######################################################
-# # recreate metadata
-# ## cant use previous gene_count_meta as that was built around run_accession
-# ## now we have sample level counts
-# ## also sc data
-# meta_mat_all <- colnames(mat_all) %>% 
-#   enframe(value = 'sample_accession') %>% 
-#   left_join(gene_count_meta %>% dplyr::select(-name)%>% dplyr::distinct(), by = 'sample_accession') %>% 
-#   # now label the scRNA pb cell types
-#   mutate(CellType = case_when(grepl('__', sample_accession) ~ str_extract(sample_accession, '__.*__') %>% gsub('__','',.)),
-#          Age = case_when(grepl('Matur', sample_accession) ~ 'Adult',
-#                          grepl("Dev\\.$", sample_accession) ~ 'Fetal',
-#                          TRUE ~ Age),
-#          Source = case_when(grepl('__', sample_accession) ~ 'scRNA',
-#                             TRUE ~ Source))
+plot_pca <- function(d, title, x = "PC1", y = "PC2", color_col = tissue_col) {
+  ggplot(d, aes(.data[[x]], .data[[y]], color = .data[[color_col]])) +
+    geom_point(alpha = 0.7) +
+    ggrepel::geom_text_repel(
+      data = d |> group_by(.data[[color_col]]) |>
+        summarise(!!x := median(.data[[x]]), !!y := median(.data[[y]]), .groups = "drop"),
+      aes(label = .data[[color_col]]), bg.colour = "white") +
+    scale_color_manual(values = pal) +
+    cowplot::theme_minimal_grid() +
+    theme(legend.position = "none") + ggtitle(title)
+}
 
-#########################################
-save(core_mm, mm_model, full_pca_mat, proj_mm, file = 'data/EiaD_metamoRph_2023.Rdata')
-system("cp data/EiaD_metamoRph_2023.Rdata ~/git/eyeIntegration_app/inst/app/www/2023/")
-#write_csv(mat_all %>% as_tibble(rownames = 'Gene'), file = 'data/EiaD_pca_analysis_mat_all.csv.gz')
-#write_csv(meta_mat_all, file = 'data/EiaD_pca_analysis_meta_mat_all.csv.gz')
-#########################################
+plot_pca(pca_tbl(refs$eiad_symbol), "All tissues")
+plot_pca(pca_tbl(refs$eiad_eye_symbol) |> filter(Cohort == "Eye"), "Eye only")
+
+
+# ---- save -------------------------------------------------------
+iwalk(refs, \(x, nm) {
+  save_reference(x$ref, file.path(out_dir, paste0(nm, "_", version, "_reference.rds")))  # slim
+  saveRDS(x$model, file.path(out_dir, paste0(nm, "_", version, "_model.rds")))
+  writeLines(x$core, file.path(out_dir, paste0(nm, "_", version, "_core_samples.txt")))
+})
